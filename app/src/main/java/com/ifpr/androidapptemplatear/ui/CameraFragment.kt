@@ -152,23 +152,34 @@ class CameraFragment : Fragment() {
             gameOverOverlay?.visibility = if (acabou) View.VISIBLE else View.GONE
             placeButton?.isEnabled = !acabou
             view.findViewById<View>(R.id.escavar)?.isEnabled = !acabou
+            if (acabou) {
+                view.findViewById<View>(R.id.coletar)?.isEnabled = false
+                statusText?.text = "Fim de jogo! Toque em Jogar novamente."
+            }
+        }
+
+        // O botão Coletar só fica ativo quando há um diamante disponível.
+        sharedViewModel.diamanteDisponivel.observe(viewLifecycleOwner) { disponivel ->
             view.findViewById<View>(R.id.coletar)?.isEnabled =
-                !acabou && currentModelFile.contains("diamante", ignoreCase = true)
+                disponivel && sharedViewModel.gameOver.value != true
         }
 
         val escavarButton = view.findViewById<View>(R.id.escavar)
         escavarButton?.setOnClickListener {
             val pedras = pedraModels()
-            sharedViewModel.sortearPedra(pedras)?.let(sharedViewModel::escavar)
+            val pedraSorteada = sharedViewModel.sortearPedra(pedras)
+            if (pedraSorteada != null) {
+                sharedViewModel.escavar(pedraSorteada)
+            } else if (pedras.isEmpty()) {
+                statusText?.text = "Nenhum modelo .glb foi encontrado na pasta assets."
+            }
         }
 
         view.findViewById<View>(R.id.coletar)?.setOnClickListener {
-            val pedraAtual = currentModelFile
-            if (pedraAtual.contains("diamante", ignoreCase = true)) {
-                sharedViewModel.registrarEncontro(pedraAtual)
+            if (sharedViewModel.coletarDiamante()) {
                 statusText?.text = "Diamante coletado! +10 pontos"
             } else {
-                statusText?.text = "Esta pedra não é um diamante. Tente escavar novamente."
+                statusText?.text = "Não há diamante disponível para coletar."
             }
         }
         createGameOverOverlay(view as ViewGroup)
@@ -181,13 +192,19 @@ class CameraFragment : Fragment() {
             sharedViewModel.selectModel(currentModelFile)
         }
 
+        // Atualiza apenas o nome do arquivo. A visibilidade controla o carregamento.
         sharedViewModel.selectedModel.observe(viewLifecycleOwner) { path ->
-            if (!path.isNullOrBlank() && path != currentModelFile) {
+            if (!path.isNullOrBlank()) {
                 currentModelFile = path
-                view.findViewById<View>(R.id.coletar)?.isEnabled =
-                    path.contains("diamante", ignoreCase = true) &&
-                            sharedViewModel.gameOver.value != true
+            }
+        }
+
+        // Escavar faz a pedra aparecer; coletar faz a pedra desaparecer.
+        sharedViewModel.pedraVisivel.observe(viewLifecycleOwner) { visivel ->
+            if (visivel) {
                 loadModel()
+            } else {
+                removeModel()
             }
         }
 
@@ -249,7 +266,7 @@ class CameraFragment : Fragment() {
                 text = "Jogar novamente"
                 setOnClickListener {
                     sharedViewModel.jogarNovamente()
-                    sharedViewModel.selectModel("Diamante.glb")
+                    statusText?.text = "Escave para encontrar um diamante!"
                 }
             })
         }
@@ -420,8 +437,9 @@ class CameraFragment : Fragment() {
         statusText?.text = "Aponte para uma mesa ou para o chão."
 
         placeButton?.apply {
-            text = "Posicionar"
+            text = "Posicionamento automático"
             isEnabled = false
+            visibility = View.GONE
         }
 
         try {
@@ -481,18 +499,14 @@ class CameraFragment : Fragment() {
                                 null
                             }
 
-                        val ready =
-                            placementHit != null &&
-                                    modelNode != null
+                        val ready = placementHit != null && modelNode != null
 
-                        placeButton?.isEnabled = ready
-
-                        statusText?.text =
-                            if (ready) {
-                                "Superfície encontrada. Toque em Posicionar."
-                            } else {
-                                "Mova o aparelho devagar sobre uma superfície."
-                            }
+                        if (ready) {
+                            placeModel()
+                        } else {
+                            statusText?.text =
+                                "Escavação realizada. Mova o aparelho devagar para detectar uma superfície."
+                        }
                     }
                 }
             }
@@ -561,8 +575,9 @@ class CameraFragment : Fragment() {
         mode = if (useCamera) Mode.CAMERA else Mode.STATIC
 
         placeButton?.apply {
-            text = "Centralizar"
+            text = "Posicionar"
             isEnabled = false
+            visibility = View.VISIBLE
         }
 
         statusText?.text = if (useCamera) {
@@ -735,6 +750,13 @@ class CameraFragment : Fragment() {
 
     private fun loadModel() {
         val scene = sceneView ?: return
+
+        // Não mostra nenhum modelo antes de uma escavação válida.
+        if (sharedViewModel.pedraVisivel.value != true) {
+            removeModel()
+            return
+        }
+
         val location = modelLocation(currentModelFile)
 
         if (location == null) {
@@ -784,7 +806,8 @@ class CameraFragment : Fragment() {
 
                 if (!isAr) {
                     scene.addChildNode(node)
-                    placeButton?.isEnabled = true
+                } else if (placementHit != null) {
+                    placeModel()
                 }
 
             } catch (e: CancellationException) {
@@ -803,16 +826,19 @@ class CameraFragment : Fragment() {
 
     private fun placeModel() {
         val ar = arView ?: return
-
-        if (anchorNode != null) {
-            loadModel()
-            return
-        }
-
         val hit = placementHit ?: return
         val model = modelNode ?: return
 
         try {
+            // Se já havia uma âncora, remove-a antes de posicionar novamente.
+            anchorNode?.let { antiga ->
+                runCatching { antiga.removeChildNode(model) }
+                runCatching { ar.removeChildNode(antiga) }
+                runCatching { antiga.anchor.detach() }
+                runCatching { antiga.destroy() }
+                anchorNode = null
+            }
+
             val anchor = AnchorNode(
                 engine = ar.engine,
                 anchor = hit.createAnchor()
@@ -823,17 +849,11 @@ class CameraFragment : Fragment() {
 
             anchorNode = anchor
             placementHit = null
-
-            placeButton?.apply {
-                text = "Reposicionar"
-                isEnabled = true
-            }
-
-            statusText?.text = "Objeto posicionado no ambiente."
+            placeButton?.isEnabled = false
+            statusText?.text = "Pedra encontrada! Use Coletar se for um diamante."
 
         } catch (_: Exception) {
-            statusText?.text =
-                "Não foi possível posicionar. Tente outra superfície."
+            statusText?.text = "Não foi possível posicionar a pedra. Mova o aparelho e tente novamente."
         }
     }
 
